@@ -14,7 +14,7 @@ Turning a long feature branch into a stack of PR-sized groups.
 git checkout feature-x                         # user is on target
 /resequence init                                # creates working = resequence/feature-x, HEAD switches to it
 /resequence plan                                # hierarchical agent delegation; draft printed for review
-# user reviews the draft, edits plan.json by hand if needed, or re-runs plan
+# user reviews the draft, edits plan.json by hand if needed (only [user-editable fields](INTERNALS.md#skill-owned-vs-user-editable-fields)), or re-runs plan
 /resequence apply                               # rewrites working as grouped commits with trailers
 git push origin <working>:pr/feature-x-part-1   # user creates PR branch at first group tip
 /resequence mark-pr <first-group-tip>           # freezes the prefix
@@ -32,7 +32,7 @@ git push origin <working>:pr/feature-x-part-1   # user creates PR branch at firs
 - Plan looks wrong? Just re-run `plan`. It re-drafts and overwrites the previous draft.
 - Apply produces unwanted commits? `rewind` returns to the pre-apply snapshot.
 - Apply hits a cherry-pick conflict? `abort` cleans both the git-level wedge and the sentinel, returns to the pre-apply snapshot.
-- Line-limit hard-fail on a single oversize commit? Manually `split` the offending source commit on target first, or hand-edit `plan.json` to use `partition_filter` to break it up.
+- Line-limit hard-fail on a single oversize commit (see [Line limit invariant](INTERNALS.md#3-line-limit))? Manually `split` the offending source commit on target first, or hand-edit `plan.json` to use [`partition_filter`](INTERNALS.md#commit-level-fields) to break it up.
 
 ---
 
@@ -120,7 +120,7 @@ git rebase --continue                           # user continues after each reso
 
 ### Why "rebase target first"
 
-The Identity invariant requires target and working to share a base. If you rebase working onto a new main without also rebasing target, `git diff target working` will show new-main's changes as a difference — not a real resequencing error, but the identity check can't tell the difference. The base-mismatch clause of the invariant handles this transiently (rebases working onto target's base for the check, then restores), but it's expensive on every operation. Rebasing target first is the clean fix.
+The [Identity invariant](INTERNALS.md#1-identity) requires target and working to share a base. If you rebase working onto a new main without also rebasing target, `git diff target working` will show new-main's changes as a difference — not a real resequencing error, but the identity check can't tell the difference. The base-mismatch clause of the invariant handles this transiently (rebases working onto target's base for the check, then restores), but it's expensive on every operation. Rebasing target first is the clean fix.
 
 ### What `resolve` does during conflicts
 
@@ -129,8 +129,8 @@ For each conflicted file, surfaces the group(s) that touched it (via `files_touc
 ### Recovery hints
 
 - Rebase wedges and you want out? `/resequence abort` runs `git rebase --abort` and restores from the sentinel snapshot if one was written.
-- After rebase completes, `verify` reports identity-check failure? Likely a real conflict in resolution. Check `git diff target working` and either fix manually or `rewind` to the pre-rebase snapshot and retry.
-- `verify` reports base mismatch? You skipped the "rebase target onto new main" step. Either do it now (then re-run `verify`) or accept the transient base-mismatch handling on every subsequent operation.
+- After rebase completes, `verify` reports identity-check failure (see [Identity invariant](INTERNALS.md#1-identity))? Likely a real conflict in resolution. Check `git diff target working` and either fix manually or `rewind` to the pre-rebase snapshot and retry.
+- `verify` reports base mismatch? You skipped the "rebase target onto new main" step. Either do it now (then re-run `verify`) or accept the [base-mismatch transient handling](INTERNALS.md#1-identity) on every subsequent operation.
 
 ---
 
@@ -170,6 +170,6 @@ Requires the working branch to not be checked out in any worktree. Interactive c
 | "I don't like the last operation's result" | `rewind` |
 | "Git says there's a rebase/cherry-pick/merge in progress" | `abort` |
 | "I want to throw this session away and start over" | `cleanup`, then `init` |
-| "Plan says working has untagged commits" | `plan` → `apply` |
-| "Identity check failed" | `rewind`; if persistent, investigate `git diff target working` |
+| "Plan says working has untagged commits" ([Plan consistency](INTERNALS.md#4-plan-consistency)) | `plan` → `apply` |
+| "Identity check failed" ([Identity invariant](INTERNALS.md#1-identity)) | `rewind`; if persistent, investigate `git diff target working` |
 | "PR-boundary ref doesn't match state.json" | `mark-pr` to reconcile |

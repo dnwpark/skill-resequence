@@ -24,22 +24,22 @@ Parse `$ARGUMENTS` as `<subcommand> [args...]`. With no subcommand, run the defa
 **Manual edits:** `split`, `combine`, `reorder`.
 **PR-aware:** `mark-pr`, `sync`, `resolve`.
 
-Brief reference (see `INTERNALS.md` for full mechanism):
+Brief reference. Each blurb states what the subcommand does and what state it leaves; links point to `INTERNALS.md` for mechanism details (cherry-pick patterns, rebase scripting, classification rules, etc.).
 
-- `init [--base <branch>] [--working <name>]` — Use current HEAD as target. Refuse if HEAD is detached, target == base, uncommitted changes present, or target has zero commits ahead of base. Create the working branch, initialize state at `<git-common-dir>/resequence/<target-slug>/` (always resolve `git rev-parse --git-common-dir` — never use bare `.git/`; see INTERNALS.md for the path-indirection rules), snapshot baseline, switch HEAD to working.
-- `rewind [<snapshot-id>]` — Undo the most recent state-changing operation. Restores both working ref and state files from a snapshot. Accepts no arg (most recent), a timestamp, or a subcommand name. Refuses if a git-level wedge is present (run `abort` first).
-- `abort` — Unwedge a mid-flight operation (git rebase/cherry-pick/merge wedge, or `/resequence` sentinel). Runs the matching `git ... --abort`, restores state files from the sentinel-named snapshot, removes the sentinel. Refuses if nothing is in-progress (use `rewind` or `cleanup` instead).
-- `cleanup [--target <branch>] [--keep-working] [--dry-run] [--yes]` — Irreversibly delete state dir, all refs under `refs/resequence/<target-branch>/`, and the working branch ref. Refuses if working is checked out in any worktree. Interactive confirmation unless `--yes`.
+- `init [--base <branch>] [--working <name>]` — Use current HEAD as target. Refuse if HEAD is detached, target == base, uncommitted changes present, or target has zero commits ahead of base. Create the working branch, initialize state, snapshot baseline, switch HEAD to working. See [State directory layout](INTERNALS.md#state-directory-layout) for the path-indirection rules (`<git-common-dir>` vs `.git`).
+- `rewind [<snapshot-id>]` — Undo the most recent state-changing operation. Restores both working ref and state files from a snapshot. Refuses if a git-level wedge is present (run `abort` first). See [rewind](INTERNALS.md#rewind--selective-undo-of-completed-operations) for argument forms.
+- `abort` — Unwedge a mid-flight operation (git rebase/cherry-pick/merge wedge, or `/resequence` sentinel). Refuses if nothing is in-progress (use `rewind` or `cleanup` instead). See [abort](INTERNALS.md#abort--unwedge) for detection and unwedge sequence.
+- `cleanup [--target <branch>] [--keep-working] [--dry-run] [--yes]` — Irreversibly delete state dir, all refs under `refs/resequence/<target-branch>/`, and the working branch ref. Refuses if working is checked out in any worktree. Interactive confirmation unless `--yes`. See [cleanup](INTERNALS.md#cleanup--whats-deleted) for what's deleted and flag semantics.
 - `status` — Print target / working / base / pr-boundary / groups / identity-check / last operation. Read-only.
 - `verify` — Identity check + plan consistency check. Untagged commits on working fail consistency. Read-only.
-- `plan` — Analyze working vs base via hierarchical Agent delegation (grouper subagent + per-commit splitter subagents). Safe to re-run on a mixed state (some tagged, some untagged commits). Writes `plan.json`, sets `plan_status="draft"`. Does not mutate history.
-- `apply` — Build working from scratch to match the plan (cherry-pick + selective stage per logical commit, embedding `Resequence-Id` trailers). Identity check at end; on failure, internally `rewind`. On cherry-pick conflict, leave sentinel for `abort`. Sets `plan_status="applied"`.
-- `split <commit>` — Break one commit into smaller commits. `<commit>` accepts SHA or logical ID. Drives `git rebase -i` non-interactively. Hard-fail if any resulting commit exceeds the line ceiling on non-test lines. Sets `plan_status="stale"`.
-- `combine <commit> [...]` — Squash specified commits. Accepts SHAs or logical IDs. Warns on splitting-rule violations but proceeds. Resulting commit reuses lowest source logical_id. Sets `plan_status="stale"`.
+- `plan` — Analyze working vs base, propose groupings. Safe to re-run on a mixed state (some tagged, some untagged commits). Writes `plan.json`, sets `plan_status="draft"`. Does not mutate history. See [plan and reorder](INTERNALS.md#plan-and-reorder--hierarchical-agent-delegation) for the grouper/splitter subagent model.
+- `apply` — Build working from scratch to match the plan, embedding `Resequence-Id` trailers. Identity check at end; on failure, internally `rewind`. On cherry-pick conflict, leave sentinel for `abort`. Sets `plan_status="applied"`. See [apply mechanism](INTERNALS.md#apply--per-commit-mechanism) for per-case (pass-through/combine/split-derived) details and author/date handling.
+- `split <commit>` — Break one commit into smaller commits. Accepts SHA or logical ID. Hard-fail if any resulting commit exceeds the line ceiling on non-test lines. Sets `plan_status="stale"`. See [split and combine](INTERNALS.md#split-and-combine--scripted-git-rebase--i) for the non-interactive rebase mechanism.
+- `combine <commit> [...]` — Squash specified commits. Accepts SHAs or logical IDs. Warns on splitting-rule violations but proceeds. Resulting commit reuses lowest source logical_id. Sets `plan_status="stale"`. See [split and combine](INTERNALS.md#split-and-combine--scripted-git-rebase--i) and [combine rule-violation warnings](INTERNALS.md#combine-rule-violation-warnings).
 - `reorder` — Re-group commits **after the pr-boundary only**. Two-phase like `plan` + `apply`.
-- `mark-pr <commit-or-group>` — Set the pr-boundary ref. Accepts a SHA, a logical ID (`g1-c3` → that specific commit), or a bare group ID (`g1` → tip of group g1, i.e. SHA of the last commit in g1's `commits[]`). Compares ref to `state.json.pr_boundary_sha`; on disagreement, surface and ask.
-- `sync` — Pull new commits from target into working. Subagent classifies each as PR-bound / group-matched / new-group and cherry-picks into the right slot. PR-bound commits land after the pr-boundary ref so the user can `git merge --ff-only` the PR branch.
-- `resolve` — During a rebase conflict, surface the conflicted file's group, `intent_tag`, and `rationale`. File granularity, not hunk granularity. User runs `git rebase --continue` themselves.
+- `mark-pr <commit-or-group>` — Set the pr-boundary ref. Accepts a SHA, a logical ID (`g1-c3`), or a bare group ID (`g1` → tip of group g1). Compares ref to `state.json.pr_boundary_sha`; on disagreement, surface and ask. See [mark-pr](INTERNALS.md#mark-pr--argument-resolution-and-discrepancy-check) for the discrepancy check.
+- `sync` — Pull new commits from target into working. Subagent classifies each as PR-bound / group-matched / new-group; PR-bound commits land after the pr-boundary ref so the user can `git merge --ff-only` the PR branch. See [sync](INTERNALS.md#sync--classify-and-place) for placement rules.
+- `resolve` — During a rebase conflict, surface the conflicted file's group, `intent_tag`, and `rationale`. File granularity, not hunk granularity. User runs `git rebase --continue` themselves. See [resolve](INTERNALS.md#resolve--file-granularity-conflict-explanation) for output format.
 
 ## Precondition gates
 
@@ -85,8 +85,8 @@ When the user describes the intent rather than typing the command, map to a chai
 |---|---|
 | "split this branch into PRs" / "stack this" / "break this up" | `init` → `plan` → (print plan) → `apply` |
 | "what's the state?" / "where are we?" | `status` |
-| "the PR was merged" / "rebase onto main" | Walk workflow 4 step by step (do not auto-execute manual rebases) |
-| "address review comments and re-stack" / "the PR has new commits" | Workflow 2: prompt for rebase, then `plan` → `apply` → `mark-pr` |
+| "the PR was merged" / "rebase onto main" | Walk [workflow 4](WORKFLOWS.md#workflow-4-rebase-onto-main-after-the-open-pr-merges) step by step (do not auto-execute manual rebases) |
+| "address review comments and re-stack" / "the PR has new commits" | [Workflow 2](WORKFLOWS.md#workflow-2-pr-sync): prompt for rebase, then `plan` → `apply` → `mark-pr` |
 | "incorporate latest target changes" / "pull in new commits from target" | `sync` |
 | "split this commit" / "this commit is too big" (with a ref) | `split <commit>` |
 | "combine these commits" (with refs) | `combine <commits...>` |
@@ -102,7 +102,13 @@ For everything else: if invariants fail mid-chain, stop, surface the failure, an
 
 ## When invoking subcommands
 
-Before running any subcommand: read `INTERNALS.md` for the SHA update protocol, snapshot/sentinel conventions, identity-invariant base-mismatch handling, and the exact mechanism for the operation. Read `WORKFLOWS.md` if the user's situation matches one of the four flows.
+Each subcommand's blurb above links to its INTERNALS.md mechanism section. In addition, read these cross-cutting INTERNALS.md sections — they apply to every mutating subcommand and the brief reference doesn't repeat them:
+
+- [SHA update protocol](INTERNALS.md#sha-update-protocol) — start- and end-of-operation refreshes of `current_sha`.
+- [Snapshot triggers vs sentinel triggers](INTERNALS.md#snapshot-triggers-vs-sentinel-triggers) — which subcommands take a snapshot, which write the in-progress sentinel.
+- [Identity invariant](INTERNALS.md#1-identity) — the empty-diff guarantee and its base-mismatch handling.
+
+Read `WORKFLOWS.md` if the user's situation matches one of the four flows.
 
 Every mutating subcommand:
 1. Refresh `current_sha` values via the SHA update protocol (start).
