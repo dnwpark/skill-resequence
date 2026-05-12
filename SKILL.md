@@ -26,7 +26,7 @@ Parse `$ARGUMENTS` as `<subcommand> [args...]`. With no subcommand, run the defa
 
 Brief reference (see `INTERNALS.md` for full mechanism):
 
-- `init [--base <branch>] [--working <name>]` — Use current HEAD as target. Refuse if HEAD is detached, target == base, uncommitted changes present, or target has zero commits ahead of base. Create the working branch, initialize state at `.git/resequence/<target-slug>/`, snapshot baseline, switch HEAD to working.
+- `init [--base <branch>] [--working <name>]` — Use current HEAD as target. Refuse if HEAD is detached, target == base, uncommitted changes present, or target has zero commits ahead of base. Create the working branch, initialize state at `<git-common-dir>/resequence/<target-slug>/` (always resolve `git rev-parse --git-common-dir` — never use bare `.git/`; see INTERNALS.md for the path-indirection rules), snapshot baseline, switch HEAD to working.
 - `rewind [<snapshot-id>]` — Undo the most recent state-changing operation. Restores both working ref and state files from a snapshot. Accepts no arg (most recent), a timestamp, or a subcommand name. Refuses if a git-level wedge is present (run `abort` first).
 - `abort` — Unwedge a mid-flight operation (git rebase/cherry-pick/merge wedge, or `/resequence` sentinel). Runs the matching `git ... --abort`, restores state files from the sentinel-named snapshot, removes the sentinel. Refuses if nothing is in-progress (use `rewind` or `cleanup` instead).
 - `cleanup [--target <branch>] [--keep-working] [--dry-run] [--yes]` — Irreversibly delete state dir, all refs under `refs/resequence/<target-branch>/`, and the working branch ref. Refuses if working is checked out in any worktree. Interactive confirmation unless `--yes`.
@@ -37,7 +37,7 @@ Brief reference (see `INTERNALS.md` for full mechanism):
 - `split <commit>` — Break one commit into smaller commits. `<commit>` accepts SHA or logical ID. Drives `git rebase -i` non-interactively. Hard-fail if any resulting commit exceeds the line ceiling on non-test lines. Sets `plan_status="stale"`.
 - `combine <commit> [...]` — Squash specified commits. Accepts SHAs or logical IDs. Warns on splitting-rule violations but proceeds. Resulting commit reuses lowest source logical_id. Sets `plan_status="stale"`.
 - `reorder` — Re-group commits **after the pr-boundary only**. Two-phase like `plan` + `apply`.
-- `mark-pr <commit>` — Set the pr-boundary ref. Compares ref to `state.json.pr_boundary_sha`; on disagreement, surface and ask.
+- `mark-pr <commit-or-group>` — Set the pr-boundary ref. Accepts a SHA, a logical ID (`g1-c3` → that specific commit), or a bare group ID (`g1` → tip of group g1, i.e. SHA of the last commit in g1's `commits[]`). Compares ref to `state.json.pr_boundary_sha`; on disagreement, surface and ask.
 - `sync` — Pull new commits from target into working. Subagent classifies each as PR-bound / group-matched / new-group and cherry-picks into the right slot. PR-bound commits land after the pr-boundary ref so the user can `git merge --ff-only` the PR branch.
 - `resolve` — During a rebase conflict, surface the conflicted file's group, `intent_tag`, and `rationale`. File granularity, not hunk granularity. User runs `git rebase --continue` themselves.
 
@@ -72,7 +72,7 @@ While the `.in-progress` sentinel exists, every mutating subcommand refuses. Rea
 | no state directory for current target | `/resequence init` |
 | `plan_status="none"` | `/resequence plan` |
 | `plan_status="draft"` | `/resequence apply` (or re-run `plan`) |
-| `plan_status="applied"`, no pr-boundary | `/resequence mark-pr <commit>` |
+| `plan_status="applied"`, no pr-boundary | `/resequence mark-pr <commit-or-group>` |
 | `plan_status="applied"`, pr-boundary set, target advanced since last sync | `/resequence sync` |
 | `plan_status="applied"`, working has untagged commits | `/resequence plan` → `/resequence apply` |
 | `plan_status="stale"` | `/resequence plan` → `/resequence apply` |
@@ -107,11 +107,11 @@ Before running any subcommand: read `INTERNALS.md` for the SHA update protocol, 
 Every mutating subcommand:
 1. Refresh `current_sha` values via the SHA update protocol (start).
 2. Check preconditions (plan_status, in-progress sentinel, identity invariant).
-3. Take the paired snapshot (backup ref + state-file copy).
-4. Write the `.in-progress` sentinel (for sentinel triggers).
+3. Take the paired snapshot (backup ref + state-file copy). Snapshot strictly precedes step 5.
+4. Write the `.in-progress` sentinel (sentinel triggers only — see INTERNALS.md).
 5. Run the operation.
-6. Run the identity check (with base-mismatch handling).
-7. Update `current_sha`/`sha_history` via the SHA update protocol (end).
-8. Remove the sentinel.
+6. Run the identity check (with base-mismatch handling). Skipped for `plan` and `mark-pr` (no tree change).
+7. Update `current_sha`/`sha_history` via the SHA update protocol (end). Skipped for `plan` and `mark-pr` (no SHA rewrite).
+8. Remove the sentinel (sentinel triggers only).
 
-On any failure during steps 5–7: internally `rewind` to the snapshot from step 3, then hard-fail with a diff summary.
+On any failure during steps 5–7: internally `rewind` to the snapshot from step 3, then hard-fail with a diff summary. Leave the sentinel in place if the failure was a cherry-pick/rebase wedge so `abort` can find it.

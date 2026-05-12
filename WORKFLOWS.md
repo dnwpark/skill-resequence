@@ -22,10 +22,10 @@ git push origin <working>:pr/feature-x-part-1   # user creates PR branch at firs
 
 ### What to expect from each step
 
-- **`init`** — refuses if HEAD is detached, target == base, uncommitted changes, or target has 0 commits ahead of base. On success, switches HEAD to `resequence/feature-x` (or whatever was passed via `--working`). State directory is at `.git/resequence/feature-x/`.
+- **`init`** — refuses if HEAD is detached, target == base, uncommitted changes, or target has 0 commits ahead of base. On success, switches HEAD to `resequence/feature-x` (or whatever was passed via `--working`). State directory is at `<git-common-dir>/resequence/feature-x/` (resolve via `git rev-parse --git-common-dir`; in a linked worktree this is an absolute path to the main repo's `.git/`, not the worktree's own `.git` file).
 - **`plan`** — prints a draft of the proposed groups. Each group lists its title, rationale, non-test line count, member logical commits, intent tags. `plan_status` is `"draft"` after.
 - **`apply`** — rewrites working from scratch. Prints per-commit progress. Identity check runs at the very end; if it fails, working is restored from the pre-apply snapshot via internal `rewind`. `plan_status` is `"applied"` after.
-- **`mark-pr <commit>`** — accepts SHA or logical_id. Sets the pr-boundary ref and records it in `state.json`. From here on, no subcommand will reorder commits at or before this ref.
+- **`mark-pr <commit-or-group>`** — accepts a SHA, a logical commit ID (`g1-c3`), or a bare group ID (`g1` → tip of group g1). Sets the pr-boundary ref and records it in `state.json`. From here on, no subcommand will reorder commits at or before this ref.
 
 ### Recovery hints
 
@@ -63,7 +63,7 @@ The `mark-pr` step is **last** because the new PR commits need to be on working 
 
 ### Recovery hints
 
-- Rebase wedges? `/resequence abort` cleans `.git/rebase-merge/` and restores from the sentinel snapshot. Then retry the rebase or fix the conflict manually.
+- Rebase wedges? `/resequence abort` cleans `<git-dir>/rebase-merge/` and restores from the sentinel snapshot. Then retry the rebase or fix the conflict manually.
 - Rebase finished but `plan` says working still has untagged commits? That's expected before `plan` + `apply`. Run them.
 - `mark-pr` reports a discrepancy between the ref and `state.json.pr_boundary_sha`? Someone moved the ref manually since the last `mark-pr`. Reconcile by accepting the new SHA or rolling back via `rewind`.
 

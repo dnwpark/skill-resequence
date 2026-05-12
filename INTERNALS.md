@@ -10,12 +10,25 @@ After every operation, `git diff <target> <working>` must be empty (with one wel
 
 ## State directory layout
 
-Per-target state lives at `.git/resequence/<target-slug>/` where `<target-slug>` is the target branch name with `/` replaced by `__` (e.g. `feature/auth-v2` → `feature__auth-v2`). This scoping matters because the user works in multiple git worktrees that all share the main repo's `.git/`. Branch names aren't reused, so the target name is a stable key.
+### Path indirection — always use `git rev-parse`, never `.git` directly
 
-Refs are similarly scoped: `refs/resequence/<target-branch>/<purpose>` (git refs accept slashes natively, so the target branch's slashes pass through unchanged).
+The user works in multiple worktrees. In a linked worktree, `.git` is a **file** (not a directory) pointing to `<main-gitdir>/worktrees/<name>/`. A naive `ls .git/resequence/` returns nothing in a linked worktree because `.git` isn't a directory — but the state actually lives under the **common gitdir**, which is shared across all worktrees.
+
+Always resolve paths through `git rev-parse`:
+
+- **`git rev-parse --git-common-dir`** — the common (shared) gitdir. This is `.git/` in the main worktree, or the absolute path to `<main>/.git/` from a linked worktree. **Use this for all `/resequence` state, all refs, and all `objects/`.**
+- **`git rev-parse --git-dir`** — the per-worktree gitdir. This is `.git/` in the main worktree, or `<main>/.git/worktrees/<name>/` in a linked worktree. **Use this for per-worktree git state** like `rebase-merge/`, `rebase-apply/`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`, `HEAD`, `index`.
+
+Throughout this document, `<git-common-dir>` means the output of `git rev-parse --git-common-dir` and `<git-dir>` means the output of `git rev-parse --git-dir`. Treat literal `.git/` references in tooling as a bug.
+
+### Layout
+
+Per-target state lives at `<git-common-dir>/resequence/<target-slug>/` where `<target-slug>` is the target branch name with `/` replaced by `__` (e.g. `feature/auth-v2` → `feature__auth-v2`). Branch names aren't reused, so the target name is a stable key. The common-dir scoping ensures parallel `/resequence` sessions in different worktrees share state correctly (and `<target-slug>` keeps them isolated per target).
+
+Refs are similarly scoped: `refs/resequence/<target-branch>/<purpose>` — git refs are addressed by name regardless of worktree, so a fully-qualified ref name works from any worktree.
 
 ```
-.git/resequence/<target-slug>/
+<git-common-dir>/resequence/<target-slug>/
 ├── config.json
 ├── state.json
 ├── plan.json
@@ -190,7 +203,7 @@ The skill walks the working branch, matches commits to plan entries by the `Rese
 
 Runs:
 - At the **start** of every subcommand (including read-only `status` and `verify`) — refreshes the in-memory view of the plan so the user sees current SHAs even after manual rebases between sessions.
-- At the **end** of every mutating subcommand (`apply`, `split`, `combine`, `sync`, `reorder`) — records the SHAs the operation produced.
+- At the **end** of every SHA-rewriting subcommand (`apply`, `split`, `combine`, `sync`, `reorder`) — records the SHAs the operation produced. Skipped for `plan` (writes only `plan.json`, doesn't touch commits) and `mark-pr` (only moves a ref, doesn't rewrite commits).
 
 `sha_history` is forensic only and never depended on for correctness. The trailer-keyed match is what holds the plan and working branch together.
 
@@ -200,15 +213,15 @@ Runs:
 
 Two distinct sets of subcommands.
 
-- **Snapshot triggers** — subcommands that change `state.json`, `plan.json`, or the working ref. These take a paired snapshot before mutating: **`plan`**, `apply`, `sync`, `split`, `combine`, `reorder`. (`plan` is included even though it only writes `plan.json`; this makes `rewind plan` available for undoing a draft.)
-- **Sentinel triggers** — subcommands that can wedge mid-flight (because they run git operations like cherry-pick/rebase). These write the `.in-progress` sentinel at start and remove it on success: `apply`, `sync`, `split`, `combine`, `reorder`. `plan` is **not** a sentinel trigger because it only writes JSON.
+- **Snapshot triggers** — subcommands that change `state.json`, `plan.json`, the `pr-boundary` ref, or the working ref. These take a paired snapshot before mutating: `plan`, `apply`, `sync`, `split`, `combine`, `reorder`, **`mark-pr`**. (`plan` is included even though it only writes `plan.json`; this makes `rewind plan` available for undoing a draft. `mark-pr` is included because it changes both `state.json.pr_boundary_sha` and the `pr-boundary` ref; `rewind mark-pr` restores both, which is cleaner than asking the user to remember the previous SHA.)
+- **Sentinel triggers** — subcommands that can wedge mid-flight (because they run git operations like cherry-pick/rebase). These write the `.in-progress` sentinel at start and remove it on success: `apply`, `sync`, `split`, `combine`, `reorder`. `plan` and `mark-pr` are **not** sentinel triggers — they only write JSON / move a ref and can't wedge.
 
 ### Backup refs and snapshots
 
 Before every snapshot-trigger subcommand, the skill takes a paired snapshot:
 
 1. **Backup ref**: `refs/resequence/<target-branch>/backup/<timestamp>-<subcommand>` pointing at the current working-branch tip.
-2. **State-file snapshot**: `.git/resequence/<target-slug>/snapshots/<timestamp>-<subcommand>/{state.json,plan.json}` — a copy of the state files as they exist at the moment of the snapshot.
+2. **State-file snapshot**: `<git-common-dir>/resequence/<target-slug>/snapshots/<timestamp>-<subcommand>/{state.json,plan.json}` — a copy of the state files as they exist at the moment of the snapshot.
 
 The pair is what makes mutations re-windable: a `git reset --hard <backup-ref>` alone would leave `plan.json` out of sync with the working branch (since `plan.json` mutates outside the ref system). `rewind` restores both as a unit — reading the snapshot directory, copying the state files back, and updating the working branch ref.
 
@@ -280,9 +293,11 @@ Keeps main-context size bounded regardless of how many commits are on working:
 
 For each logical commit in the plan, in order:
 
-1. **Pass-through** (one origin, no `partition_filter`): `git cherry-pick -n <origin-sha>`, then `git commit -m <message-with-trailer>`.
-2. **Combine** (multiple origins): `git cherry-pick -n <origin-1>; git cherry-pick -n <origin-2>; ...`, then `git commit -m <merged-message-with-trailer>`.
-3. **Split-derived** (origin shared with sibling commits, each with its own `partition_filter`): cherry-pick the origin once (`git cherry-pick -n <origin-sha>`) and let 3-way merge handle any conflicts with the in-progress working tree. Then `git restore --staged .` to unstage everything while keeping the cherry-pick's worktree changes. For each sibling in plan order, selectively stage the portion belonging to it (file-level via `git add <files>`; hunk-level via `git apply --cached <patch-with-matching-fingerprints>` built from the unstaged diff) and `git commit -m <message-with-trailer>`. After the last sibling, the staging area and worktree should be clean.
+1. **Pass-through** (one origin, no `partition_filter`): `git cherry-pick <origin-sha>` (without `-n` — preserves author and author-date automatically; updates committer to current user), then `git commit --amend -m '<message-with-trailer>' --no-edit-author` to append the `Resequence-Id` trailer to the message while preserving author info.
+2. **Combine** (multiple origins): `git cherry-pick -n <origin-1>; git cherry-pick -n <origin-2>; ...` to stage the merged diff, then `git commit -m '<merged-message-with-trailer>' --author="$(git log -1 --format='%an <%ae>' <origin-1>)" --date="$(git log -1 --format='%aI' <origin-1>)"`. Author and author-date come from the **first** origin; committer is the current user.
+3. **Split-derived** (origin shared with sibling commits, each with its own `partition_filter`): `git cherry-pick -n <origin-sha>` once to stage the full origin diff (3-way merge handles any conflicts with the in-progress working tree). Then `git restore --staged .` to unstage everything while keeping the cherry-pick's worktree changes. For each sibling in plan order, selectively stage the portion belonging to it (file-level via `git add <files>`; hunk-level via `git apply --cached <patch-with-matching-fingerprints>` built from the unstaged diff) and `git commit -m '<message-with-trailer>' --author="$(git log -1 --format='%an <%ae>' <origin-sha>)" --date="$(git log -1 --format='%aI' <origin-sha>)"`. After the last sibling, the staging area and worktree should be clean.
+
+**Author/date policy**: author and author-date are always preserved from the origin commit (the first origin for combines). Committer becomes the current user — that's correct, since the current user is the one rewriting history. Never use bare `git commit` without `--author`/`--amend --no-edit-author` after `cherry-pick -n`, since that silently rewrites the author to the current user.
 
 Per-commit sanity check: staged tree matches `files_touched`, no merge markers in working tree. Identity check runs once at the **end** of `apply`, never per-commit (the working branch only reaches the target's tree at the final commit).
 
@@ -294,7 +309,7 @@ Drive `git rebase -i` non-interactively: write the desired todo list to a temp f
 
 `split`: mark the target commit `edit`. On stop, `git reset HEAD~` and stage hunks selectively via `git add` + `git commit` for each partition piece. Hard-fail if any resulting commit exceeds the line ceiling on non-test lines.
 
-`combine`: write a todo with `pick` for the first source and `squash`/`fixup` for the rest. Warns on splitting-rule violations (any of the four rules) but proceeds — manual override is trusted.
+`combine`: write a todo with `pick` for the first source and `squash`/`fixup` for the rest. Warns on splitting-rule violations (any of the five rules) but proceeds — manual override is trusted.
 
 ### `sync` — classify and place
 
@@ -315,7 +330,7 @@ Example output:
 
 Does not call `git rebase --continue` itself — the user runs the rebase and re-invokes `resolve` as needed.
 
-Refuses unless mid-rebase (detected by `.git/rebase-merge/` or `.git/rebase-apply/`).
+Refuses unless mid-rebase (detected by `<git-dir>/rebase-merge/` or `<git-dir>/rebase-apply/`).
 
 ### `combine` rule-violation warnings
 
@@ -325,13 +340,20 @@ Apply to all five splitting rules. Before squashing, scan the combined hunks aga
 
 Multiple violations are listed. Skill proceeds in all cases — manual override is trusted.
 
-### `mark-pr` — discrepancy check
+### `mark-pr` — argument resolution and discrepancy check
 
-Before setting `refs/resequence/<target-branch>/pr-boundary` at the given commit, compare the current value of the ref to what `state.json.pr_boundary_sha` recorded last. If they disagree (someone moved the ref manually, or a previous `sync` placed PR-bound commits without yet advancing the boundary), surface the discrepancy and ask the user how to proceed.
+`<commit>` accepts three forms:
+- **SHA** (40-char hex or any unambiguous prefix) — used directly.
+- **Logical commit ID** (`g<N>-c<M>`) — resolves to the `current_sha` of that plan entry.
+- **Bare group ID** (`g<N>`) — resolves to the `current_sha` of the *last* commit in that group's `commits[]` (tip-of-group). This is the common case for "I just pushed group g1 as a PR; freeze it."
+
+Before setting `refs/resequence/<target-branch>/pr-boundary` at the resolved SHA, compare the current value of the ref to what `state.json.pr_boundary_sha` recorded last. If they disagree (someone moved the ref manually, or a previous `sync` placed PR-bound commits without yet advancing the boundary), surface the discrepancy and ask the user how to proceed.
+
+Since `mark-pr` is a snapshot trigger (see Snapshot triggers vs sentinel triggers), `rewind mark-pr` restores both the previous `state.json.pr_boundary_sha` value and the ref's previous tip.
 
 ### `cleanup` — what's deleted
 
-- The state directory `.git/resequence/<target-slug>/` (including any `.archived-*` siblings and the `snapshots/` subdirectory).
+- The state directory `<git-common-dir>/resequence/<target-slug>/` (including any `.archived-*` siblings and the `snapshots/` subdirectory).
 - Every ref under `refs/resequence/<target-branch>/` (pr-boundary and all backup refs).
 - The working branch ref itself (unless `--keep-working`).
 
@@ -349,8 +371,8 @@ Flags:
 ### `abort` — unwedge
 
 **Detection**:
-- Git-level in-progress state: `.git/rebase-merge/`, `.git/rebase-apply/`, `.git/CHERRY_PICK_HEAD`, or `.git/MERGE_HEAD`.
-- `/resequence` in-progress sentinel at `.git/resequence/<target-slug>/.in-progress`.
+- Git-level in-progress state: `<git-dir>/rebase-merge/`, `<git-dir>/rebase-apply/`, `<git-dir>/CHERRY_PICK_HEAD`, or `<git-dir>/MERGE_HEAD`.
+- `/resequence` in-progress sentinel at `<git-common-dir>/resequence/<target-slug>/.in-progress`.
 
 **Action**:
 1. If a git-level state is present, run the matching `git ... --abort` (`rebase`, `cherry-pick`, `merge`).
@@ -361,7 +383,7 @@ Refuses if neither type of in-progress state is detected.
 
 ### `rewind` — selective undo of completed operations
 
-Restores both the working branch ref AND the state files from a snapshot. Without an argument, rewinds the most recent. With an argument, accepts a timestamp or subcommand name (`plan`/`apply`/`split`/`combine`/`sync`/`reorder`/`init`).
+Restores both the working branch ref AND the state files from a snapshot. Without an argument, rewinds the most recent. With an argument, accepts a timestamp or snapshot-trigger subcommand name (`plan`/`apply`/`split`/`combine`/`sync`/`reorder`/`mark-pr`/`init`).
 
 Preconditions: at least one snapshot must exist. Refuses if a git-level wedge is present — run `abort` first.
 
@@ -373,11 +395,11 @@ After `rewind`, `plan_status` reflects the snapshot's value. If `rewind` removes
 
 1. **SHA update protocol (start)** — refresh `current_sha` from working.
 2. **Precondition gates** — check `plan_status`, in-progress sentinel, identity invariant.
-3. **Paired snapshot** — backup ref + state-file copy.
+3. **Paired snapshot** — backup ref + state-file copy. The snapshot captures the **pre-operation** state files (whatever `state.json` and `plan.json` currently contain). For `plan` specifically, this means `plan.json` is snapshotted *as it is now* — which may be empty (post-init), a previous draft, or applied. The snapshot is always taken **before** the operation writes anything; step 3 strictly precedes step 5.
 4. **Write sentinel** (sentinel triggers only).
 5. **Run the operation**.
-6. **Identity check** (with base-mismatch handling).
-7. **SHA update protocol (end)** — record SHAs the operation produced.
+6. **Identity check** (with base-mismatch handling). Skipped for `plan` and `mark-pr` (they don't touch the working ref's tree).
+7. **SHA update protocol (end)** — record SHAs the operation produced. Skipped for `plan` (it doesn't rewrite any SHAs) and `mark-pr` (it doesn't change any commit content).
 8. **Remove sentinel** (sentinel triggers only).
 
 On failure during 5–7: internally `rewind` to step 3's snapshot, hard-fail with a diff summary, leave the sentinel for `abort` if the failure was a cherry-pick conflict.
